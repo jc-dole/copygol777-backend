@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: copygol777-backend
+    env: python
+    # Región Frankfurt (EU), como JN3:16: las APIs públicas de datos
+    # deportivos responden mejor desde la UE que desde EE. UU.
+    region: frankfurt
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/salud
+    envVars:
+      - key: POLL_INTERVAL_SECONDS
+        value: "900"
+      - key: MIN_PROBABILIDAD_PCT
+        value: "55"
+      - key: FRONTEND_URL
+        value: "https://copygol777.tukatrachito777.workers.dev"
+      - key: LIGAS
+        value: "epl,la-liga,bundesliga,serie-a,ligue-1,mls,brazil-serie-a,efl-championship"
