@@ -25,6 +25,7 @@
 # Sin modo demo, sin datos de muestra, sin señales simuladas en ningún lado.
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -160,8 +161,15 @@ def _pronostico_texto(market: str, selection: str, line: Any) -> str:
 
 
 def _id_estable(*partes: str) -> str:
+    """ID estable de una señal a partir de sus datos (liga, partido,
+    mercado, selección, línea). Debe ser EL MISMO en cada proceso y en
+    cada reinicio: el hash() de Python cambia con cada arranque del
+    proceso (PYTHONHASHSEED), así que con hash() el ID cambiaba cada vez
+    que Render reiniciaba el servidor y el automático volvía a apostar
+    el mismo partido como si fuera una señal nueva. hashlib.md5 es
+    determinista: mismo pick, mismo ID, siempre."""
     base = "|".join(p.strip().lower() for p in partes if p)
-    return "bb-" + str(abs(hash(base)) % 10**12)
+    return "bb-" + hashlib.md5(base.encode("utf-8")).hexdigest()[:12]
 
 
 # ------------------------------------------------------- picks manuales
