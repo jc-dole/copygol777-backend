@@ -13,6 +13,10 @@
 #   2. Picks manuales REALES que Dole cargue por POST /api/picks-manuales
 #      (partido, liga, mercado, pronóstico, momio, tipster, hora de inicio).
 #      Se guardan en picks-manuales.json, que empieza VACÍO ([]).
+#   3. API-Football (https://v3.football.api-sports.io, llave solo en la
+#      variable de entorno API_FOOTBALL_KEY) — SOLO el marcador final
+#      previsto junto a cada pronóstico (endpoint /predictions). Sin llave
+#      o si la API no trae predicción, la señal sale sin marcador.
 #
 # REGLA DE ORO: nunca inventar señales. Sin pick real disponible, el
 # backend responde lista vacía y el frontend muestra "Esperando señal...".
@@ -22,6 +26,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +51,18 @@ MIN_PROBABILIDAD = float(os.getenv("MIN_PROBABILIDAD_PCT", "55"))
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "900"))  # 15 min
 FRONTEND_URL = os.getenv("FRONTEND_URL", "")
 PICKS_FILE = Path(os.getenv("PICKS_FILE", str(Path(__file__).parent / "picks-manuales.json")))
+
+# API-Football (https://v3.football.api-sports.io) — SOLO para el marcador
+# final previsto junto a cada pronóstico (endpoint /predictions). Llave SOLO
+# en la variable de entorno API_FOOTBALL_KEY, NUNCA en el código. Plan
+# gratis: 100 llamadas/día, sin tarjeta. Sin llave, las señales salen
+# igual pero sin marcador. NUNCA se inventa un marcador.
+API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY", "").strip()
+API_FOOTBALL_BASE = "https://v3.football.api-sports.io"
+AF_TTL_SEGUNDOS = 12 * 3600  # caché largo: 12 h por dato
+AF_TTL_FALLO_SEGUNDOS = 3600  # si la llamada FALLA, reintento en 1 h
+# (no 12 h: un error pasajero no debe dejar sin marcador todo el día,
+# pero tampoco quemar la cuota reintentando cada 15 min).
 
 LIGAS_NOMBRE = {
     "epl": "Premier League (EPL)",
@@ -87,6 +105,14 @@ estado: dict[str, Any] = {
     "ultima_actualizacion": None,
     "senales_vistas": set(),  # ids ya difundidos (para detectar señal nueva)
 }
+
+# Cachés de API-Football (en memoria): nunca se llama dos veces por el
+# mismo dato. Se guarda (expiración, valor): 12 h si la llamada salió
+# bien, 1 h si falló.
+af_fixtures_cache: dict[str, tuple[float, list]] = {}   # "YYYY-MM-DD" -> (expira, fixtures)
+af_pred_cache: dict[int, tuple[float, Optional[str]]] = {}  # fixture_id -> (expira, "2-1" o None)
+af_llamadas = 0
+af_estado = "sin_llave"  # sin_llave | ok | error
 
 
 # ------------------------------------------------------------------ ayuda
@@ -259,6 +285,158 @@ def mezclar_senales(modelo: list[dict]) -> list[dict]:
     return sorted(vistas.values(), key=lambda s: s["hora_inicio"])
 
 
+# ------------------------------------------------------- API-Football
+# SOLO el MARCADOR PREVISTO junto a cada pronóstico. Presupuesto:
+# 1 llamada por partido (endpoint /predictions) + 1 llamada al día para
+# resolver los IDs de los partidos (/fixtures?date=). Todo con caché de
+# 12 h: nunca se llama dos veces por el mismo dato. Sin llave o si la
+# API falla o no trae predicción, la señal sale sin marcador. NUNCA se
+# inventa un marcador.
+
+def _norm_equipo(nombre: str) -> str:
+    """Nombre de equipo normalizado para comparar: minúsculas, sin
+    acentos ni puntuación, espacios simples."""
+    n = unicodedata.normalize("NFKD", (nombre or "").lower())
+    n = "".join(c for c in n if not unicodedata.combining(c))
+    n = re.sub(r"[^a-z0-9 ]", " ", n)
+    return re.sub(r"\s+", " ", n).strip()
+
+
+def _similitud_equipo(a: str, b: str) -> int:
+    """0 = nada, 1 = comparten palabra larga, 2 = un nombre contiene al
+    otro, 3 = iguales. Los nombres del modelo y de API-Football no siempre
+    son idénticos ('Newcastle United' vs 'Newcastle', 'AC Milan' vs
+    'Milan', 'Atalanta BC' vs 'Atalanta')."""
+    na, nb = _norm_equipo(a), _norm_equipo(b)
+    if not na or not nb:
+        return 0
+    if na == nb:
+        return 3
+    if na in nb or nb in na:
+        return 2
+    ta = {t for t in na.split() if len(t) >= 5}
+    tb = {t for t in nb.split() if len(t) >= 5}
+    return 1 if ta & tb else 0
+
+
+async def _af_get(client: httpx.AsyncClient, ruta: str,
+                  params: dict) -> Optional[dict]:
+    """Una llamada a API-Football. Devuelve el JSON o None si falla.
+    Cuenta la llamada; un fallo nunca tumba las señales."""
+    global af_llamadas, af_estado
+    af_llamadas += 1
+    try:
+        r = await client.get(f"{API_FOOTBALL_BASE}{ruta}", params=params,
+                             headers={"x-apisports-key": API_FOOTBALL_KEY,
+                                      "User-Agent": "COPYGOL777/1.0"},
+                             timeout=20.0)
+        if r.status_code != 200:
+            af_estado = "error"
+            log.warning("API-Football %s HTTP %s", ruta, r.status_code)
+            return None
+        af_estado = "ok"
+        return r.json()
+    except Exception as e:  # noqa: BLE001
+        af_estado = "error"
+        log.warning("API-Football %s error: %s", ruta, e)
+        return None
+
+
+async def _af_fixtures_fecha(client: httpx.AsyncClient, fecha: str) -> list:
+    """Todos los partidos de una fecha (1 llamada al día, caché 12 h).
+    Si la llamada falla, se cachea la lista vacía solo 1 h."""
+    ahora = datetime.now(timezone.utc).timestamp()
+    hit = af_fixtures_cache.get(fecha)
+    if hit and ahora < hit[0]:
+        return hit[1]
+    data = await _af_get(client, "/fixtures", {"date": fecha})
+    fixtures = (data or {}).get("response") or []
+    ttl = AF_TTL_SEGUNDOS if data is not None else AF_TTL_FALLO_SEGUNDOS
+    af_fixtures_cache[fecha] = (ahora + ttl, fixtures)
+    return fixtures
+
+
+def _buscar_fixture_id(fixtures: list, local: str, visitante: str,
+                       hora: datetime) -> Optional[int]:
+    """Encuentra el partido por nombres de equipos. Deben coincidir local
+    Y visitante en el mismo fixture; si hay varios, gana el de inicio más
+    cercano a la hora de la señal."""
+    mejor = None
+    mejor_puntos = -1
+    mejor_diff: Optional[float] = None
+    for f in fixtures:
+        try:
+            equipos = f.get("teams") or {}
+            sl = _similitud_equipo(local, (equipos.get("home") or {}).get("name") or "")
+            sv = _similitud_equipo(visitante, (equipos.get("away") or {}).get("name") or "")
+        except Exception:  # noqa: BLE001
+            continue
+        if sl < 1 or sv < 1:
+            continue
+        puntos = sl + sv
+        fh = _parse_fecha((f.get("fixture") or {}).get("date"))
+        diff = abs((fh - hora).total_seconds()) if fh else 1e9
+        if puntos > mejor_puntos or (puntos == mejor_puntos and
+                                     (mejor_diff is None or diff < mejor_diff)):
+            mejor = (f.get("fixture") or {}).get("id")
+            mejor_puntos = puntos
+            mejor_diff = diff
+    return mejor
+
+
+async def _af_marcador(client: httpx.AsyncClient, fixture_id: int) -> Optional[str]:
+    """Marcador previsto '2-1' para un partido (1 llamada, caché 12 h).
+    Si la API responde bien pero no hay predicción, el None se cachea
+    12 h; si la llamada FALLA, solo 1 h (para reintentarlo pronto)."""
+    ahora = datetime.now(timezone.utc).timestamp()
+    hit = af_pred_cache.get(fixture_id)
+    if hit and ahora < hit[0]:
+        return hit[1]
+    marcador = None
+    data = await _af_get(client, "/predictions", {"fixture": fixture_id})
+    try:
+        resp = (data or {}).get("response") or []
+        goles = (resp[0].get("predictions") or {}).get("goals") or {}
+        casa = int(str(goles.get("home")).strip())
+        fuera = int(str(goles.get("away")).strip())
+        if casa >= 0 and fuera >= 0:
+            marcador = f"{casa}-{fuera}"
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        marcador = None
+    ttl = AF_TTL_SEGUNDOS if data is not None else AF_TTL_FALLO_SEGUNDOS
+    af_pred_cache[fixture_id] = (ahora + ttl, marcador)
+    return marcador
+
+
+async def enriquecer_analisis(client: Optional[httpx.AsyncClient],
+                              senales: list[dict]) -> list[dict]:
+    """Añade a cada señal analisis={"marcador_previsto": "2-1"} (o None).
+    Sin llave no se llama a nada: todas salen con analisis None."""
+    resultado = []
+    for s in senales:
+        copia = dict(s)
+        copia["analisis"] = None
+        resultado.append(copia)
+        if not API_FOOTBALL_KEY:
+            continue
+        partes = re.split(r"\s+vs\s+", str(s.get("partido") or ""),
+                          maxsplit=1, flags=re.IGNORECASE)
+        if len(partes) != 2:
+            continue
+        local, visitante = partes[0].strip(), partes[1].strip()
+        hora = _parse_fecha(s.get("hora_inicio"))
+        if hora is None:
+            continue
+        fixtures = await _af_fixtures_fecha(client, hora.strftime("%Y-%m-%d"))
+        fid = _buscar_fixture_id(fixtures, local, visitante, hora)
+        if not fid:
+            continue
+        marcador = await _af_marcador(client, fid)
+        if marcador:
+            copia["analisis"] = {"marcador_previsto": marcador}
+    return resultado
+
+
 # ------------------------------------------------------------------ WS
 class GestorWS:
     def __init__(self) -> None:
@@ -285,10 +463,47 @@ class GestorWS:
 gestor = GestorWS()
 
 
-async def refrescar_mezcla() -> None:
-    """Recalcula la lista (modelo + manuales) y difunde si cambió
-    la señal principal (la de inicio más próximo)."""
+def crear_cliente_http() -> httpx.AsyncClient:
+    """Cliente HTTP con el proxy del entorno (si lo hay) y el almacén de CA
+    del sistema. En Render no hay proxy y la conexión es directa.
+    trust_env=False: el entorno local tiene variables de proxy (NO_PROXY
+    con IPv6 entre corchetes) que httpx no puede parsear y tumbaban el
+    cliente. Pero SIN proxy no hay salida a internet en esta VM (el egress
+    es un proxy). Solución: leer el proxy del entorno y pasarlo explícito.
+    Con proxy, además, hay que verificar con el almacén de CA del sistema
+    (/etc/ssl/certs/ca-certificates.crt), porque el proxy hace
+    interceptación TLS con su propia CA, que no está en el paquete certifi
+    que usa httpx por defecto."""
+    proxy = os.getenv("HTTPS_PROXY") or os.getenv("https_proxy") or None
+    verify: Any = True
+    if proxy:
+        for _cand in ("/etc/ssl/certs/ca-certificates.crt",
+                      "/etc/ssl/certs/ca-bundle.crt"):
+            if Path(_cand).exists():
+                verify = _cand
+                break
+    return httpx.AsyncClient(trust_env=False, proxy=proxy, verify=verify)
+
+
+async def refrescar_mezcla(client: Optional[httpx.AsyncClient] = None) -> None:
+    """Recalcula la lista (modelo + manuales), añade el marcador previsto
+    si hay llave de API-Football, y difunde si cambió la señal principal
+    (la de inicio más próximo)."""
     nuevas = mezclar_senales(estado["modelo"])
+    # Siempre se enriquece: sin llave, cada señal lleva analisis=None
+    # (sin llamar a nada); con llave, el marcador previsto si lo hay.
+    propio = False
+    cli = client
+    if cli is None and API_FOOTBALL_KEY:
+        cli = crear_cliente_http()
+        propio = True
+    try:
+        nuevas = await enriquecer_analisis(cli, nuevas)
+    except Exception as e:  # noqa: BLE001 - sin marcador, pero con señales
+        log.warning("enriquecer analisis error: %s", e)
+    finally:
+        if propio:
+            await cli.aclose()
     anterior = estado["senales"][0]["id"] if estado["senales"] else None
     estado["senales"] = nuevas
     estado["ultima_actualizacion"] = datetime.now(timezone.utc).isoformat()
@@ -304,33 +519,14 @@ async def refrescar_mezcla() -> None:
 async def actualizar_senales(client: httpx.AsyncClient) -> None:
     """Un ciclo: lee Bet Better y refresca la mezcla."""
     estado["modelo"] = await fetch_betbetter(client)
-    await refrescar_mezcla()
+    await refrescar_mezcla(client)
 
 
 async def bucle_poll() -> None:
     await asyncio.sleep(5)
     while True:
         try:
-            # trust_env=False: el entorno local tiene variables de proxy
-            # (NO_PROXY con IPv6 entre corchetes) que httpx no puede
-            # parsear y tumbaban el cliente. Pero SIN proxy no hay salida
-            # a internet en esta VM (el egress es un proxy). Solución:
-            # leer el proxy del entorno y pasarlo explícito; en Render
-            # no hay proxy y la conexión es directa.
-            # Con proxy, además, hay que verificar con el almacén de CA
-            # del sistema (/etc/ssl/certs/ca-certificates.crt), porque
-            # el proxy hace interceptación TLS con su propia CA, que no
-            # está en el paquete certifi que usa httpx por defecto.
-            proxy = os.getenv("HTTPS_PROXY") or os.getenv("https_proxy") or None
-            verify: Any = True
-            if proxy:
-                for _cand in ("/etc/ssl/certs/ca-certificates.crt",
-                              "/etc/ssl/certs/ca-bundle.crt"):
-                    if Path(_cand).exists():
-                        verify = _cand
-                        break
-            async with httpx.AsyncClient(trust_env=False, proxy=proxy,
-                                         verify=verify) as client:
+            async with crear_cliente_http() as client:
                 await actualizar_senales(client)
         except Exception as e:  # noqa: BLE001 - el bucle nunca muere
             log.warning("ciclo poll error: %s", e)
@@ -380,6 +576,19 @@ async def salud() -> dict:
             "manuales": {
                 "estado": "ok",
                 "detalle": f"{len(cargar_manuales())} picks manuales guardados",
+            },
+            "api_football": {
+                "estado": af_estado,
+                "detalle": (
+                    "Sin llave API_FOOTBALL_KEY: las señales salen sin "
+                    "marcador previsto"
+                    if af_estado == "sin_llave" else
+                    "Marcador previsto junto a cada pronóstico "
+                    "(endpoint /predictions)"
+                    if af_estado == "ok" else
+                    "API-Football con error: las señales salen sin "
+                    "marcador previsto"),
+                "llamadas": af_llamadas,
             },
         },
         "llamadas_betbetter": estado["llamadas_betbetter"],
