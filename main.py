@@ -14,9 +14,11 @@
 #      (partido, liga, mercado, pronóstico, momio, tipster, hora de inicio).
 #      Se guardan en picks-manuales.json, que empieza VACÍO ([]).
 #   3. API-Football (https://v3.football.api-sports.io, llave solo en la
-#      variable de entorno API_FOOTBALL_KEY) — SOLO el marcador final
-#      previsto junto a cada pronóstico (endpoint /predictions). Sin llave
-#      o si la API no trae predicción, la señal sale sin marcador.
+#      variable de entorno API_FOOTBALL_KEY) — SOLO el ganador previsto y
+#      la línea de goles junto a cada pronóstico (endpoint /predictions).
+#      API-Football NO publica un marcador exacto: su campo "goals" es
+#      una línea de apuesta (ej. "-1.5"), no un resultado. Sin llave o si
+#      la API no trae predicción, la señal sale sin pronóstico extra.
 #
 # REGLA DE ORO: nunca inventar señales. Sin pick real disponible, el
 # backend responde lista vacía y el frontend muestra "Esperando señal...".
@@ -52,16 +54,17 @@ POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "900"))  # 15 min
 FRONTEND_URL = os.getenv("FRONTEND_URL", "")
 PICKS_FILE = Path(os.getenv("PICKS_FILE", str(Path(__file__).parent / "picks-manuales.json")))
 
-# API-Football (https://v3.football.api-sports.io) — SOLO para el marcador
-# final previsto junto a cada pronóstico (endpoint /predictions). Llave SOLO
-# en la variable de entorno API_FOOTBALL_KEY, NUNCA en el código. Plan
-# gratis: 100 llamadas/día, sin tarjeta. Sin llave, las señales salen
-# igual pero sin marcador. NUNCA se inventa un marcador.
+# API-Football (https://v3.football.api-sports.io) — SOLO para el ganador
+# previsto y la línea de goles junto a cada pronóstico (endpoint
+# /predictions). Llave SOLO en la variable de entorno API_FOOTBALL_KEY,
+# NUNCA en el código. Plan gratis: 100 llamadas/día, sin tarjeta. Sin
+# llave, las señales salen igual pero sin pronóstico extra. NUNCA se
+# inventa un marcador ni un ganador.
 API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY", "").strip()
 API_FOOTBALL_BASE = "https://v3.football.api-sports.io"
 AF_TTL_SEGUNDOS = 12 * 3600  # caché largo: 12 h por dato
 AF_TTL_FALLO_SEGUNDOS = 3600  # si la llamada FALLA, reintento en 1 h
-# (no 12 h: un error pasajero no debe dejar sin marcador todo el día,
+# (no 12 h: un error pasajero no debe dejar sin pronóstico extra todo el día,
 # pero tampoco quemar la cuota reintentando cada 15 min).
 
 LIGAS_NOMBRE = {
@@ -286,12 +289,12 @@ def mezclar_senales(modelo: list[dict]) -> list[dict]:
 
 
 # ------------------------------------------------------- API-Football
-# SOLO el MARCADOR PREVISTO junto a cada pronóstico. Presupuesto:
-# 1 llamada por partido (endpoint /predictions) + 1 llamada al día para
-# resolver los IDs de los partidos (/fixtures?date=). Todo con caché de
-# 12 h: nunca se llama dos veces por el mismo dato. Sin llave o si la
-# API falla o no trae predicción, la señal sale sin marcador. NUNCA se
-# inventa un marcador.
+# SOLO el GANADOR PREVISTO y la LÍNEA DE GOLES junto a cada pronóstico.
+# Presupuesto: 1 llamada por partido (endpoint /predictions) + 1 llamada
+# al día para resolver los IDs de los partidos (/fixtures?date=). Todo
+# con caché de 12 h: nunca se llama dos veces por el mismo dato. Sin
+# llave o si la API falla o no trae predicción, la señal sale sin
+# pronóstico extra. NUNCA se inventa un marcador ni un ganador.
 
 def _norm_equipo(nombre: str) -> str:
     """Nombre de equipo normalizado para comparar: minúsculas, sin
@@ -334,8 +337,17 @@ async def _af_get(client: httpx.AsyncClient, ruta: str,
             af_estado = "error"
             log.warning("API-Football %s HTTP %s", ruta, r.status_code)
             return None
+        data = r.json()
+        # La API responde HTTP 200 aunque la cuenta esté suspendida o sin
+        # permiso: en ese caso trae errors.access y response vacío. Eso
+        # NO es "ok": si no se detecta, /api/salud miente diciendo que
+        # todo va bien mientras las señales salen sin pronóstico extra.
+        if isinstance(data, dict) and data.get("errors"):
+            af_estado = "error"
+            log.warning("API-Football %s errors: %s", ruta, data.get("errors"))
+            return None
         af_estado = "ok"
-        return r.json()
+        return data
     except Exception as e:  # noqa: BLE001
         af_estado = "error"
         log.warning("API-Football %s error: %s", ruta, e)
@@ -384,33 +396,41 @@ def _buscar_fixture_id(fixtures: list, local: str, visitante: str,
     return mejor
 
 
-async def _af_marcador(client: httpx.AsyncClient, fixture_id: int) -> Optional[str]:
-    """Marcador previsto '2-1' para un partido (1 llamada, caché 12 h).
+async def _af_prediccion(client: httpx.AsyncClient, fixture_id: int) -> Optional[dict]:
+    """Ganador previsto y línea de goles para un partido (1 llamada, caché 12 h).
+    API-Football NO publica un marcador exacto: su campo "goals" es una
+    línea de apuesta (ej. "-1.5"), no un resultado, así que NUNCA se
+    convierte en "2-1" ni en ningún marcador. Se devuelven solo el ganador
+    previsto (winner.name) y la línea de goles (under_over, ej. "+1.5").
     Si la API responde bien pero no hay predicción, el None se cachea
     12 h; si la llamada FALLA, solo 1 h (para reintentarlo pronto)."""
     ahora = datetime.now(timezone.utc).timestamp()
     hit = af_pred_cache.get(fixture_id)
     if hit and ahora < hit[0]:
         return hit[1]
-    marcador = None
+    prediccion = None
     data = await _af_get(client, "/predictions", {"fixture": fixture_id})
     try:
         resp = (data or {}).get("response") or []
-        goles = (resp[0].get("predictions") or {}).get("goals") or {}
-        casa = int(str(goles.get("home")).strip())
-        fuera = int(str(goles.get("away")).strip())
-        if casa >= 0 and fuera >= 0:
-            marcador = f"{casa}-{fuera}"
+        pred = (resp[0].get("predictions") or {})
+        ganador = ((pred.get("winner") or {}).get("name") or "").strip()
+        linea = str(pred.get("under_over") or "").strip()
+        if ganador or linea:
+            prediccion = {}
+            if ganador:
+                prediccion["ganador_previsto"] = ganador
+            if linea:
+                prediccion["linea_goles"] = linea
     except (IndexError, KeyError, TypeError, ValueError, AttributeError):
-        marcador = None
+        prediccion = None
     ttl = AF_TTL_SEGUNDOS if data is not None else AF_TTL_FALLO_SEGUNDOS
-    af_pred_cache[fixture_id] = (ahora + ttl, marcador)
-    return marcador
+    af_pred_cache[fixture_id] = (ahora + ttl, prediccion)
+    return prediccion
 
 
 async def enriquecer_analisis(client: Optional[httpx.AsyncClient],
                               senales: list[dict]) -> list[dict]:
-    """Añade a cada señal analisis={"marcador_previsto": "2-1"} (o None).
+    """Añade a cada señal analisis={"ganador_previsto": "...", "linea_goles": "+1.5"} (o None).
     Sin llave no se llama a nada: todas salen con analisis None."""
     resultado = []
     for s in senales:
@@ -431,9 +451,9 @@ async def enriquecer_analisis(client: Optional[httpx.AsyncClient],
         fid = _buscar_fixture_id(fixtures, local, visitante, hora)
         if not fid:
             continue
-        marcador = await _af_marcador(client, fid)
-        if marcador:
-            copia["analisis"] = {"marcador_previsto": marcador}
+        prediccion = await _af_prediccion(client, fid)
+        if prediccion:
+            copia["analisis"] = prediccion
     return resultado
 
 
@@ -486,12 +506,12 @@ def crear_cliente_http() -> httpx.AsyncClient:
 
 
 async def refrescar_mezcla(client: Optional[httpx.AsyncClient] = None) -> None:
-    """Recalcula la lista (modelo + manuales), añade el marcador previsto
+    """Recalcula la lista (modelo + manuales), añade el pronóstico extra
     si hay llave de API-Football, y difunde si cambió la señal principal
     (la de inicio más próximo)."""
     nuevas = mezclar_senales(estado["modelo"])
     # Siempre se enriquece: sin llave, cada señal lleva analisis=None
-    # (sin llamar a nada); con llave, el marcador previsto si lo hay.
+    # (sin llamar a nada); con llave, el pronóstico extra si lo hay.
     propio = False
     cli = client
     if cli is None and API_FOOTBALL_KEY:
@@ -499,7 +519,7 @@ async def refrescar_mezcla(client: Optional[httpx.AsyncClient] = None) -> None:
         propio = True
     try:
         nuevas = await enriquecer_analisis(cli, nuevas)
-    except Exception as e:  # noqa: BLE001 - sin marcador, pero con señales
+    except Exception as e:  # noqa: BLE001 - sin pronóstico extra, pero con señales
         log.warning("enriquecer analisis error: %s", e)
     finally:
         if propio:
@@ -581,13 +601,13 @@ async def salud() -> dict:
                 "estado": af_estado,
                 "detalle": (
                     "Sin llave API_FOOTBALL_KEY: las señales salen sin "
-                    "marcador previsto"
+                    "pronóstico extra"
                     if af_estado == "sin_llave" else
-                    "Marcador previsto junto a cada pronóstico "
-                    "(endpoint /predictions)"
+                    "Ganador previsto y línea de goles junto a cada "
+                    "pronóstico (endpoint /predictions)"
                     if af_estado == "ok" else
                     "API-Football con error: las señales salen sin "
-                    "marcador previsto"),
+                    "pronóstico extra"),
                 "llamadas": af_llamadas,
             },
         },
